@@ -45,6 +45,22 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(calc.policy(self.cfg,3,8)['VALIDATOR_FEE'],'0.05')
         self.assertEqual(calc.policy(self.cfg,3,9)['VALIDATOR_FEE'],'0.1')
         with self.assertRaises(ValueError): calc.policy(self.cfg,2,8)
+    def test_epoch_12_commission_covers_all_delegators_and_supercharged_rewards(self):
+        self.cfg['VALIDATOR_FEE']='0.05'
+        self.cfg['COMMISSION_SCHEDULE']=[
+            {'era':3,'from_epoch':0},
+            {'era':3,'from_epoch':12,**dict.fromkeys(calc.RATES,'0.10')},
+        ]
+        stakes=[{'public_key':A,'balance':'1','timing':None}]
+        for reward,group,old_gross in [(100,{},95),(200,{},175),
+                                       (100,{'foundation':[A]},70),(100,{'labs':[A]},60)]:
+            block={'reward_nano':reward,'snark_nano':0,'fees_nano':0,'slot':1,'winner':A}
+            for epoch in (11,12,13):
+                with self.subTest(epoch=epoch,reward=reward,group=group):
+                    result=calc.calculate(self.cfg,3,epoch,stakes,[block],base_coinbase_nano=100,carry={},**group)
+                    gross=old_gross if epoch==11 else reward*9//10
+                    self.assertEqual(result['gross_nano'],{A:gross})
+                    self.assertEqual(result['validator_nano'],reward-gross)
     def test_invalid_money_address_and_redirect_fail_closed(self):
         for value in ['NaN','-1','1.1']:
             with self.subTest(value=value):

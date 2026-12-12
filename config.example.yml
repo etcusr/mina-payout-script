@@ -177,16 +177,17 @@ WITHDRAW_MEMO: ""
 # Effective rates are frozen in every immutable plan. A schedule must cover
 # each requested era/epoch. Rows inherit unspecified rates from earlier rows
 # in that era, then from the base rates above. Never edit a historical plan.
+# This example keeps the base rates through epoch 11 in era 3 and sets
+# all four validator commissions to 10% starting with epoch 12.
 # COMMISSION_SCHEDULE:
 #   - era: 3
 #     from_epoch: 0
-#     VALIDATOR_FEE: 0.05
-#     VALIDATOR_FEE_SP: 0.05
-#     VALIDATOR_FEE_FOUNDATION: 0.05
-#     VALIDATOR_FEE_O1LABS: 0.05
 #   - era: 3
-#     from_epoch: 10
+#     from_epoch: 12
 #     VALIDATOR_FEE: 0.10
+#     VALIDATOR_FEE_SP: 0.10
+#     VALIDATOR_FEE_FOUNDATION: 0.10
+#     VALIDATOR_FEE_O1LABS: 0.10
 
 # Preflight bounds. No fallback to cached/archive-only chain tips is permitted
 # for financial decisions. See README for scope and recovery.
