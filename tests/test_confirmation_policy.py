@@ -1,4 +1,4 @@
-"""3-block settlement and 15-block next-epoch gate, fake transport only."""
+"""Three-block settlement and configurable next-epoch confirmations, fake transport only."""
 import tempfile
 import importlib.util
 import unittest
@@ -54,6 +54,17 @@ class ConfirmationPolicyTests(unittest.TestCase):
         self.assertEqual(self.w.store().get_plan(digest),original)
         self.assertEqual(original['min_confirmations'],20)
         self.assertEqual(self.w.store().list_intents()[0]['evidence']['required_depth'],3)
+
+    def test_next_epoch_defaults_to_six_and_cannot_go_lower(self):
+        self.config.pop('PREVIOUS_PAYOUT_CONFIRMATIONS_NUM')
+        self.paid(); self.fake.chain[0]['depth']=5
+        with self.assertRaisesRegex(StateError,'5/6'): self.plan(epoch=8)
+        self.config['PREVIOUS_PAYOUT_CONFIRMATIONS_NUM']=1
+        with self.assertRaisesRegex(StateError,'5/6'): self.plan(epoch=8)
+        self.fake.chain[0]['depth']=6
+        self.config.pop('PREVIOUS_PAYOUT_CONFIRMATIONS_NUM')
+        self.w.send(self.plan(epoch=8),password='test')
+        self.assertEqual(self.fake.calls.count(('send',5)),1)
 
     def test_fourteen_blocks_block_next_epoch_fifteen_allow(self):
         self.paid(); self.fake.chain[0]['depth']=14

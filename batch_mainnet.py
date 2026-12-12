@@ -13,9 +13,11 @@ import urllib.request
 import warnings
 
 from batch_accounting import BatchStore, FILENAME, canonical_plan, readonly_snapshot
+from payout_calculation import previous_payout_depth
 from payout_state import StateError, atomic_write_json, wallet_lock
 
 PROJECT=Path(__file__).resolve().parent
+STANDALONE_HISTORY_DEPTH=15
 
 
 def signer_packet(plan,index,nonce):
@@ -79,9 +81,10 @@ class BatchWorkflow:
 
     def send_next(self,digest,password_provider):
         plan=self.store.get_plan(digest)
+        history_depth=previous_payout_depth(self.adapter.config) if 'payout_plan' in plan else STANDALONE_HISTORY_DEPTH
         for other,p in self.store.list_plans(plan['wallet'],plan['network']):
             if other!=digest:
-                self.reconcile(other,required_depth=15)
+                self.reconcile(other,required_depth=history_depth)
                 if any(r['status'] not in ('confirmed','failed','cancelled') for r in self.store.rows(other)):
                     raise StateError('A previous batch operation is unfinished')
         had_unknown=any(r['status']=='unknown' for r in self.store.rows(digest))
@@ -105,7 +108,7 @@ class BatchWorkflow:
         # Password entry and signing can take arbitrarily long. Refresh batch
         # ancestry after that wait as well as ordinary payment proofs below.
         for previous,_ in self.store.list_plans(plan['wallet'],plan['network']):
-            self.reconcile(previous,required_depth=3 if previous==digest else 15)
+            self.reconcile(previous,required_depth=3 if previous==digest else history_depth)
         fresh=self.adapter.approve(plan,digest);self._identity(plan,fresh)
         if fresh['account']['nonce']!=row['nonce']:raise StateError('Nonce changed after signing; original intent retained')
         if not self.store.claim(digest,row['index']):return self.store.rows(digest)

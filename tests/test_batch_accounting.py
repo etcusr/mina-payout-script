@@ -292,7 +292,7 @@ class BatchAccountingTests(unittest.TestCase):
         flow = Workflow({'SEND_FROM_ADDRESS': W, 'EXPECTED_CHAIN_ID': 'chain'}, self.temp.name, adapter=Fake())
         flow._verify_previous(normal, {}, verify_batches=False)
 
-    def test_ordinary_history_enforces_three_and_fifteen_block_depths(self):
+    def test_ordinary_history_enforces_three_and_six_block_minimums(self):
         from payout_workflow import Workflow
         from tests.test_workflow import Fake
         normal = StateStore(self.root, create=True)
@@ -303,4 +303,11 @@ class BatchAccountingTests(unittest.TestCase):
             flow._verify_previous(normal, {})
             self.assertEqual(checker.call_args.kwargs['required_depth'], 3)
             flow._verify_previous(normal, {}, next_epoch=10)
+            self.assertEqual(checker.call_args.kwargs['required_depth'], 6)
+            flow.config['PREVIOUS_PAYOUT_CONFIRMATIONS_NUM'] = 15
+            flow._verify_previous(normal, {}, next_epoch=10)
             self.assertEqual(checker.call_args.kwargs['required_depth'], 15)
+            flow.config['PREVIOUS_PAYOUT_CONFIRMATIONS_NUM'] = 6
+            flow.config['TX_CONFIRMATIONS_NUM'] = 8
+            flow._verify_previous(normal, {}, next_epoch=10)
+            self.assertEqual(checker.call_args.kwargs['required_depth'], 8)

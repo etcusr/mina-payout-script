@@ -44,8 +44,9 @@ CONFIRMATIONS_NUM: 20
 # recorded with each confirmation proof without changing immutable payment data.
 TX_CONFIRMATIONS_NUM: 3
 # Before calculating/sending a later payout epoch, freshly verify previous
-# payouts with at least 15 descendants. Wallet withdrawals recheck at TX depth.
-PREVIOUS_PAYOUT_CONFIRMATIONS_NUM: 15
+# payouts with at least 6 descendants. Higher configured thresholds still apply.
+# Wallet withdrawals recheck at TX depth.
+PREVIOUS_PAYOUT_CONFIRMATIONS_NUM: 6
 
 # send_payout.py / withdraw.py (and aliases) automatically back up and settle.
 # Maximum confirmation wait in seconds; expiry stays pending, never "paid".

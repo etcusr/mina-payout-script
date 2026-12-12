@@ -5,6 +5,7 @@ from money import parse_decimal, mina_to_nano
 import redirects
 
 RATES=('VALIDATOR_FEE','VALIDATOR_FEE_SP','VALIDATOR_FEE_FOUNDATION','VALIDATOR_FEE_O1LABS')
+MIN_PREVIOUS_PAYOUT_DEPTH=6
 
 def validate_address(address):
     """Validate Mina public key Base58Check encoding, not ownership."""
@@ -24,6 +25,11 @@ def integer(value, name='amount', minimum=0):
     if type(value) is not int or value<minimum or value>=2**64:
         raise ValueError(name+' must be an integer in the allowed range')
     return value
+
+def previous_payout_depth(config):
+    """Minimum depth of earlier payouts when calculating or sending a new epoch."""
+    key='PREVIOUS_PAYOUT_CONFIRMATIONS_NUM'
+    return max(MIN_PREVIOUS_PAYOUT_DEPTH,integer(config.get(key,MIN_PREVIOUS_PAYOUT_DEPTH),key,1))
 
 def policy(config,era,epoch):
     result={key:config.get(key,'0') for key in RATES}

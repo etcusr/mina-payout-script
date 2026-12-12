@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from decimal import Decimal
 from money import mina_to_nano, nano_to_mina
-from payout_calculation import validate_address, integer
+from payout_calculation import validate_address, integer, previous_payout_depth
 from payout_state import StateStore, StateError, wallet_lock, atomic_write_json
 
 PROJECT=Path(__file__).resolve().parent
@@ -206,11 +206,11 @@ class Workflow:
 
     def _verify_previous(self,store,health,*,current_digest=None,next_epoch=None,verify_batches=True):
         """Fresh exact proofs before a new operation; never infer success from age."""
-        next_depth=integer(self.config.get('PREVIOUS_PAYOUT_CONFIRMATIONS_NUM',15),'PREVIOUS_PAYOUT_CONFIRMATIONS_NUM',1)
+        next_depth=previous_payout_depth(self.config)
         if verify_batches:
             from batch_accounting import verify_history
             verify_history(self.state_dir,self.config,self.wallet,self.network,
-                           required_depth=max(15,self.tx_depth({}),next_depth) if next_epoch is not None else max(3,self.tx_depth({})),exclude=current_digest)
+                           required_depth=max(self.tx_depth({}),next_depth if next_epoch is not None else 3),exclude=current_digest)
         for record in store.historical_records():
             if record['metadata'].get('kind')!='initialization': continue
             baseline=json.loads(record['payload'])

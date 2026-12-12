@@ -145,6 +145,30 @@ class EpochBatchWorkflowTests(unittest.TestCase):
         self.assertEqual(income['available_nano'],23)
         self.assertEqual(income['withdrawn_with_fees_nano'],0)
 
+    def test_next_epoch_checks_six_before_calculation_and_on_both_sides_of_signing(self):
+        self.config['PREVIOUS_PAYOUT_CONFIRMATIONS_NUM']=6
+        d=self.plan(count=1); self.w.send(d,password='test')
+        self.fake.include_batch(depth=3)
+        self.w.reconcile(d,commit=True)
+        health=self.fake.health
+        self.fake.health=lambda **kwargs: dict(health(**kwargs),current_epoch=10,epoch_closed=True)
+        previous=self.fake.batch_proofs[self.fake.batch_sent[0]['tx_hash']]
+        def verify(config,expected,required_depth):
+            self.assertEqual(required_depth,6)
+            return dict(previous,in_chain_status='applied',
+                        status='pending' if previous['depth']<required_depth else 'applied')
+        with patch('batch_archive.verify',side_effect=verify):
+            previous['depth']=5
+            with self.assertRaisesRegex(StateError,'5/6'):
+                self.w.create_plan(9,self.c,{'ledger_hash':'next'})
+            self.assertEqual(len(self.w.store().list_plans()),1)
+            previous['depth']=6
+            following=self.w.create_plan(9,self.c,{'ledger_hash':'next'})
+            with patch.object(self.fake,'batch_proof',wraps=self.fake.batch_proof) as proofs:
+                self.w.send(following,password='test')
+        self.assertEqual([call.kwargs['required_depth'] for call in proofs.call_args_list],[6,6])
+        self.assertEqual([p['nonce'] for p in self.fake.batch_sent],[4,5])
+
     def test_withdraw_after_batch_uses_owner_income_and_known_batch_nonce(self):
         d=self.plan(count=1);self.w.send(d,password='test');self.fake.include_batch()
         self.w.reconcile(d,commit=True)
