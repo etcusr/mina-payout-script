@@ -4,6 +4,10 @@
 
 Exact reward calculation and recoverable Mina payouts using your producer and archive PostgreSQL. Payments are authorized by immutable plans and a durable SQLite journal. Legacy CSV files are historical evidence, never a retry queue.
 
+## Validator commission
+
+Starting with **epoch 12 of era 3**, our validator charges **10% commission for all delegators**, including the Mina Foundation and O(1) Labs. The rate applies to both regular and supercharged rewards. Epoch 11 and earlier epochs keep their original rates.
+
 ## Setup
 
 Python 3.9+, the dependencies in `requirements.txt`, a complete Mina archive, a synced producer with the payout key, and SSH access are required. `./scripts/install.sh` creates a virtualenv and copies `config.example.yml` without overwriting an existing configuration. Configure your addresses, monetary policy, `EXPECTED_CHAIN_ID`, actual remote GraphQL port, SSH alias, and a **SELECT-only** archive connection. The config remains private.
