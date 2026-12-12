@@ -19,6 +19,10 @@ TERMINAL = ('confirmed', 'failed')
 UNSIGNED = ('planned', 'cancelled')
 
 
+class BatchDepthPending(StateError):
+    """The journal matches an included transaction that still needs descendants."""
+
+
 def canonical_plan(plan):
     if not isinstance(plan, dict):
         raise StateError('batch plan must be an object')
@@ -368,8 +372,24 @@ def verify_history(state_dir, config, wallet, network, *, required_depth=3, excl
         for row in store.rows(digest):
             if row['status']=='cancelled':
                 continue
-            proof = batch_archive.verify(config, store.expected(digest, row['index']), required_depth=required_depth)
-            if not isinstance(proof, dict) or proof.get('status') != ('applied' if row['status'] == 'confirmed' else 'failed') or proof.get('on_best_chain') is not True or type(proof.get('depth')) is not int or proof['depth'] < required_depth:
-                raise StateError('Свежая цепочка не подтверждает предыдущую пакетную операцию.')
-            if not _matches(proof, store.expected(digest, row['index'])):
+            expected = store.expected(digest, row['index'])
+            proof = batch_archive.verify(config, expected, required_depth=required_depth)
+            if not isinstance(proof, dict) or proof.get('on_best_chain') is not True:
+                raise StateError(f"Не удалось подтвердить пакет с nonce={row['nonce']} в основной цепочке.")
+            if not _matches(proof, expected):
                 raise StateError('Свежая пакетная квитанция не совпадает с исходной операцией.')
+            outcome = 'applied' if row['status'] == 'confirmed' else 'failed'
+            depth, height = proof.get('depth'), proof.get('height')
+            # Only a matching receipt on the best chain can justify a wait hint.
+            if (proof.get('status') == 'pending' and proof.get('in_chain_status') == outcome
+                    and type(depth) is int and 0 <= depth < required_depth
+                    and type(height) is int and height >= 0):
+                label = 'Пакет'
+                if 'payout_plan' in plan:
+                    epoch = ordinary.get_plan(plan['payout_plan'])['epoch']
+                    label = f'Эпоха {epoch}, пакет'
+                raise BatchDepthPending(
+                    f"{label} №{row['index']+1} · nonce={row['nonce']} · {outcome.capitalize()} · блок {height}.\n"
+                    f"Подтверждений пока {depth}/{required_depth}. Дождитесь высоты {height+required_depth}.")
+            if proof.get('status') != outcome or type(depth) is not int or depth < required_depth:
+                raise StateError('Свежая цепочка не подтверждает предыдущую пакетную операцию.')

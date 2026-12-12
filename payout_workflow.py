@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import uuid
+from datetime import datetime
 from pathlib import Path
 from decimal import Decimal
 from money import mina_to_nano, nano_to_mina
@@ -18,6 +19,37 @@ PROJECT=Path(__file__).resolve().parent
 
 class PendingPayments(StateError):
     """Fresh evidence cannot yet settle every payment; no financial commit."""
+
+class UnsettledOperation(StateError):
+    """Identify the blocking plan without inferring a chain outcome from local state."""
+    def __init__(self,digest,plan,intents=()):
+        self.digest=digest
+        self.withdrawal=plan.get('kind')=='withdrawal'
+        if not self.withdrawal:
+            from payout_batch_state import is_batch_plan
+            kind='пакетных выплат' if is_batch_plan(plan) else 'выплат'
+            super().__init__(f"Не завершена сверка {kind} за эпоху {plan['epoch']}.")
+            return
+        kind={'auto':'автоматического вывода дохода','manual':'ручного вывода'}.get(
+            plan.get('withdrawal_source'),'вывода')
+        lines=[f'Не завершена сверка {kind}.']
+        meanings={
+            'submitted':'Отправка зарегистрирована. Подтверждение из цепочки ещё не записано.',
+            'unknown':'Исход отправки неизвестен.',
+            'reserved':'Средства зарезервированы. Результат отправки не записан.',
+            'confirmed':'Подтверждение получено. Итог сверки ещё не записан.',
+            'failed':'Вывод не состоялся. Итог сверки ещё не записан.',
+        }
+        for intent in intents:
+            try:
+                date=datetime.fromisoformat(intent['created']).astimezone().strftime('%d.%m.%Y %H:%M %Z')
+            except (KeyError,TypeError,ValueError,OverflowError,OSError):
+                date='дата неизвестна'
+            status=intent['status']
+            lines.append(f"Запись в журнале от {date} · nonce={intent['nonce']} · {status}")
+            lines.append(meanings[status])
+        lines.append('Не отправляйте перевод повторно.')
+        super().__init__('\n'.join(lines))
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),default=str).encode()).hexdigest()
@@ -192,12 +224,12 @@ class Workflow:
             from payout_batch_state import is_batch_plan
             if is_batch_plan(plan):
                 if store.settlement(digest) is None:
-                    raise StateError('Предыдущая пакетная эпоха не сверена.')
+                    raise UnsettledOperation(digest,plan)
                 continue  # Exact zkApp proofs are checked by verify_history.
             intents=store.list_intents(plan_digest=digest)
             if not intents: continue
             if store.settlement(digest) is None:
-                raise StateError('Предыдущая операция не сверена; сначала продолжите её исходную команду.')
+                raise UnsettledOperation(digest,plan,intents)
             required=self.tx_depth(plan)
             if plan.get('kind','payout')=='payout' and next_epoch is not None:
                 required=max(required,next_depth)
@@ -356,7 +388,7 @@ class Workflow:
     def _unsettled(self,store,except_digest=None):
         for digest,p in store.list_plans(self.wallet,self.network):
             if digest!=except_digest and p.get('kind','payout')=='payout' and store.settlement(digest) is None:
-                raise StateError('another payout plan remains unsettled; reconcile it before using carry or withdrawing')
+                raise UnsettledOperation(digest,p)
         data=self._ledger(); history=data['history'] if data else []
         for path in list(self.root.glob('sended_txs_e*.csv'))+list(self.root.glob('e*_payouts.csv')):
             m=re.search(r'(?:sended_txs_e|e)(\d+)',path.name)

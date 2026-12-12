@@ -269,6 +269,33 @@ class EpochBatchStateTests(unittest.TestCase):
         with patch('batch_archive.verify', return_value={'status': 'unknown'}):
             with self.assertRaises(StateError): verify_history(self.root, {}, W, 'chain')
 
+    def test_previous_batch_reports_required_depth_only_for_verified_inclusion(self):
+        self.link(); self.resolve(); self.resolve(1)
+        self.store.settle(self.digest, {})
+        before = (self.store.path.read_bytes(), self.batches.path.read_bytes())
+        expected = self.batches.expected(self.batch_digest, 0)
+        pending = dict(expected, status='pending', in_chain_status='applied',
+                       on_best_chain=True, height=100, depth=3)
+        for depth, required in [(3, 15), (14, 15), (15, 20)]:
+            with self.subTest(depth=depth, required=required), \
+                    patch('batch_archive.verify', return_value=dict(pending, depth=depth)), \
+                    self.assertRaises(StateError) as error:
+                verify_history(self.root, {}, W, 'chain', required_depth=required)
+            for text in ('Эпоха 9', 'пакет №1', 'nonce=10', 'Applied', 'блок 100',
+                         f'{depth}/{required}', f'высоты {100+required}'):
+                self.assertIn(text, str(error.exception))
+        for change in ({'tx_hash':'other'}, {'on_best_chain':False}, {'in_chain_status':'failed'},
+                       {'status':'unknown'}, {'depth':True}, {'depth':-1}, {'height':None}):
+            with self.subTest(change=change), \
+                    patch('batch_archive.verify', return_value=dict(pending, **change)), \
+                    self.assertRaises(StateError) as error:
+                verify_history(self.root, {}, W, 'chain', required_depth=15)
+            self.assertNotIn('Дождитесь', str(error.exception))
+        with patch('batch_archive.verify', side_effect=lambda config, expected, required_depth:
+                   dict(expected, status='applied', on_best_chain=True, height=100, depth=15)):
+            verify_history(self.root, {}, W, 'chain', required_depth=15)
+        self.assertEqual(before, (self.store.path.read_bytes(), self.batches.path.read_bytes()))
+
     def test_old_plans_keep_ordinary_intents(self):
         legacy = epoch_plan(epoch=8, policy={})
         digest = self.store.create_plan(legacy)

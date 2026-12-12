@@ -252,7 +252,7 @@ def main(argv=None):
     resume_hint=None
     display=None
     from payout_state import StateError, verified_restore, wallet_lock
-    from payout_workflow import Workflow
+    from payout_workflow import Workflow, UnsettledOperation
     from payout_app import calculate_epoch, legacy_status, report, vrf_report
     from money import mina_to_nano, nano_to_mina
     try:
@@ -299,10 +299,17 @@ def main(argv=None):
                         result={'plans':[{'digest':d,'epoch':p['epoch'],'era':p['era'],'kind':p.get('kind','payout'),'operation_id':p.get('operation_id'),'settled':store.settlement(d) is not None} for d,p in store.list_plans(workflow.wallet,workflow.network) if args.epoch is None or p['epoch']==args.epoch],
                                 'intents':store.list_intents(workflow.wallet,network=workflow.network),'carry_nano':workflow.carry()}
                 elif args.command=='plan':
+                    from batch_accounting import BatchDepthPending
                     if args.epoch is None: raise StateError('--epoch is required')
                     # Legacy local report is safe even when the network is unavailable.
                     ensure_tunnel()
-                    result=calculate_epoch(workflow,args.epoch,preview=args.preview)
+                    try:
+                        result=calculate_epoch(workflow,args.epoch,preview=args.preview)
+                    except BatchDepthPending as error:
+                        if display: display.finish()
+                        print(paint(f'План за эпоху {args.epoch} пока не сохранён.\n{error}', 'yellow',stream=sys.stderr),file=sys.stderr)
+                        print('После этого повторите расчёт. Для предварительного просмотра добавьте --preview.',file=sys.stderr)
+                        return 1
                     if not args.json: report(result)
                     if args.vrf or args.vrf_refresh:
                         ensure_tunnel()
@@ -390,6 +397,17 @@ def main(argv=None):
         print('Прервано. Состояние сохранено. При продолжении вывода не используйте --new-operation.',file=sys.stderr)
         if resume_hint: print('Для продолжения: '+resume_hint,file=sys.stderr)
         return 130
+    except UnsettledOperation as error:
+        if display: display.finish()
+        prefix=f'План выплат за эпоху {args.epoch} не сохранён. ' if args.command=='plan' else 'Операция остановлена. '
+        print(paint(prefix+str(error),'red',stream=sys.stderr),file=sys.stderr)
+        check=continuation_command(args,workflow,['python3','payout_cli.py','reconcile','--plan',error.digest])
+        print('В каталоге проекта проверьте операцию без отправки и записи в журнал\n  '+check,file=sys.stderr)
+        if error.withdrawal:
+            print('Если перевод подтверждён, повторите команду сверки с флагом --commit для записи результата.',file=sys.stderr)
+        if args.command=='plan':
+            print(f'После успешной сверки повторите расчёт за эпоху {args.epoch}.',file=sys.stderr)
+        return 1
     except (preflight.PreflightError,tunnel.TunnelError,StateError) as error:
         if display: display.finish()
         if display: print(paint('Проверка/операция остановлена. Успешное завершение не подтверждено.','red',stream=sys.stderr),file=sys.stderr)

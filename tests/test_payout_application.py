@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -40,6 +41,73 @@ class ApplicationTests(unittest.TestCase):
         self.data['report']['blocks'][0]['mature']=False
         with self.assertRaises(ValueError): payout_app.calculate_epoch(self.w,8,provider=lambda w,e,h:self.data)
         self.assertFalse((self.root/'e8_payouts.csv').exists())
+
+    def blocked_plan(self):
+        import payout_cli
+        original=payout_app.calculate_epoch
+        def calculate(w,e,preview=False):
+            return original(w,e,preview=preview,provider=lambda *args:self.data)
+        err=io.StringIO()
+        with patch('payout_workflow.LiveAdapter',return_value=self.fake), \
+                patch.object(payout_cli,'load_config',return_value=self.config), \
+                patch.object(payout_cli.tunnel,'ensure',return_value={}), \
+                patch.object(payout_app,'calculate_epoch',side_effect=calculate), \
+                contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(err):
+            code=payout_cli.main(['plan','--epoch','8','--project-root',str(self.root),
+                                  '--config',str(self.root/'test config.yml'),'--state-dir',str(self.w.state_dir)])
+        self.assertEqual(code,1)
+        self.assertFalse((self.root/'e8_payouts.csv').exists())
+        return err.getvalue()
+
+    def test_blocked_plan_identifies_unsettled_auto_withdrawal_and_gives_safe_check(self):
+        import owner_income
+        from datetime import datetime
+        store=self.w.store()
+        owner_income.initialize_account(store,W,'chain',self.fake.nonce)
+        owner_income.record_credit(store,{'wallet':W,'network':'chain','era':'3','epoch':6,
+            'validator_nano':100,'retained_own_nano':0,'payout_fees_nano':0,'own_paid_nano':0})
+        digest=self.w.withdraw(A,None,password='test')['plan']
+        self.fake.include()  # Applied, but no local settlement yet.
+        intent,=store.list_intents(plan_digest=digest)
+        created=datetime.fromisoformat(intent['created']).astimezone().strftime('%d.%m.%Y')
+        before=store.path.read_bytes()
+        error=self.blocked_plan()
+        for value in ('эпоху 8','автоматического вывода',created,'nonce=4','submitted','Не отправляйте'):
+            self.assertIn(value,error)
+        for value in (W,A,'mina_withdraw','mina_pay','исходную команду'):
+            self.assertNotIn(value,error)
+        command,=[shlex.split(line) for line in error.splitlines() if line.strip().startswith('python3 ')]
+        self.assertEqual(command[:5],['python3','payout_cli.py','reconcile','--plan',digest])
+        self.assertNotIn('--commit',command)
+        self.assertIn('После успешной сверки повторите расчёт за эпоху 8',error)
+        base=Path(payout_app.__file__).resolve().parent
+        for flag,path in [('--config',self.root/'test config.yml'),('--project-root',self.root),('--state-dir',self.w.state_dir)]:
+            self.assertEqual((base/command[command.index(flag)+1]).resolve(),path.resolve())
+        self.assertEqual(store.path.read_bytes(),before)
+        self.assertIsNone(store.settlement(digest))
+        self.w.reconcile(digest,commit=True)
+        self.assertIn('plan',payout_app.calculate_epoch(self.w,8,provider=lambda *args:self.data))
+        self.assertEqual([call for call in self.fake.calls if isinstance(call,tuple)],[('send',4)])
+
+    def test_unknown_withdrawal_is_not_reported_as_submitted(self):
+        from payout_state import StateError
+        self.fake.fail='submit'
+        with self.assertRaises(StateError): self.w.withdraw(A,10,password='test')
+        error=self.blocked_plan()
+        self.assertIn('ручного вывода',error)
+        self.assertIn('unknown',error)
+        self.assertIn('неизвестен',error)
+        self.assertNotIn('submitted',error)
+        self.assertNotIn('mina_withdraw',error)
+
+    def test_blocked_plan_names_the_previous_payout_epoch(self):
+        digest=payout_app.calculate_epoch(self.w,7,provider=lambda *args:self.data)['plan']
+        error=self.blocked_plan()
+        self.assertIn('выплат за эпоху 7',error)
+        self.assertIn('reconcile --plan '+digest,error)
+        self.assertNotIn('вывода',error)
+        self.assertNotIn('unlock',self.fake.calls)
+
     def test_cli_wrappers_help_from_unrelated_cwd_without_config(self):
         project=Path(__file__).resolve().parents[1]
         for name in ('calc_rewards.py','send_payout.py','withdraw.py','reconcile.py','payout_cli.py'):
