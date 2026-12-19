@@ -232,3 +232,15 @@ class EpochBatchWorkflowTests(unittest.TestCase):
         self.w.reconcile(d,commit=True)
         self.assertEqual(sum(self.w.carry().values()),270)
         self.assertFalse((self.root/'.payout-state/batch-mainnet.sqlite3').exists())
+
+    def test_balance_closes_empty_batch_epoch_without_building_or_signing(self):
+        from payout_app import calculate_epoch
+        data={'ledger_hash':'ledger','stakes':[],'blocks':[],'base_coinbase_nano':300,
+              'foundation':[],'labs':[],'report':{'blocks':[]}}
+        with patch.object(self.fake,'build_batch',side_effect=AssertionError('unexpected build')):
+            result=calculate_epoch(self.w,8,provider=lambda *args:data)
+        self.assertTrue(result['auto_settled'])
+        self.assertEqual(self.w.store().settlement(result['plan']),{})
+        self.assertEqual(self.fake.batch_sent,[])
+        self.assertEqual(set(self.fake.calls),{'health'})
+        self.assertFalse((self.w.state_dir/'batch-mainnet.sqlite3').exists())

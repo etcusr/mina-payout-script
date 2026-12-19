@@ -42,6 +42,128 @@ class ApplicationTests(unittest.TestCase):
         with self.assertRaises(ValueError): payout_app.calculate_epoch(self.w,8,provider=lambda w,e,h:self.data)
         self.assertFalse((self.root/'e8_payouts.csv').exists())
 
+    def empty_epoch(self,epoch=8,**options):
+        data=dict(self.data,blocks=[],report={'blocks':[]})
+        return payout_app.calculate_epoch(self.w,epoch,provider=lambda *args:data,**options)
+
+    def test_closed_empty_epoch_auto_settles_once_with_backups_and_no_send(self):
+        import owner_income
+        store=self.w.store()
+        result=self.empty_epoch(7)
+        d=result['plan']
+        self.assertTrue(result['auto_settled'])
+        self.assertTrue(result['payment_status']['settled'])
+        self.assertEqual(store.settlement(d),{})
+        self.assertEqual(store.list_intents(),[])
+        self.assertEqual((self.root/'e7_payouts.csv').read_bytes(),b'')
+        backups=list((self.w.state_dir/'backups').iterdir())
+        self.assertEqual(len(backups),2)
+        self.assertTrue((self.root/result['backup']/'manifest.json').is_file())
+        before=store.path.read_bytes()
+        with patch.object(payout_app,'live_block_report',return_value={'blocks':[]}):
+            again=payout_app.calculate_epoch(self.w,7,provider=lambda *a:self.fail('recalculation'))
+        self.assertEqual(again['plan'],d)
+        self.assertFalse(again.get('auto_settled'))
+        self.assertTrue(again['payment_status']['settled'])
+        self.assertEqual(store.path.read_bytes(),before)
+        self.assertCountEqual((self.w.state_dir/'backups').iterdir(),backups)
+        self.assertEqual(len(owner_income.summary(store,W,'chain')['credits']),1)
+        self.assertEqual(set(self.fake.calls),{'health'})
+        for item,phrase in ((result,'закрыта автоматически'),(again,'уже закрыта')):
+            output=io.StringIO()
+            with contextlib.redirect_stdout(output): payout_app.report(item)
+            self.assertIn(phrase,output.getvalue())
+            self.assertNotIn('зафиксированы для отправки',output.getvalue())
+            self.assertNotIn('свежую глубину',output.getvalue())
+        self.assertIn('plan',payout_app.calculate_epoch(self.w,8,provider=lambda *a:self.data))
+
+    def test_dust_is_carried_but_zero_blocks_do_not_hide_a_payable_balance(self):
+        self.config['MINIMUM_PAYOUT']='0.000000150'
+        first=payout_app.calculate_epoch(self.w,7,provider=lambda *a:self.data)
+        self.assertTrue(first['payment_status']['settled'])
+        self.assertEqual(self.w.carry(),{A:100})
+        self.assertEqual(first['wallet']['carried_obligations_nano'],100)
+        self.config['MINIMUM_PAYOUT']='0'
+        next_plan=self.empty_epoch()
+        self.assertEqual(next_plan['calculation']['net_nano'],{A:99})
+        self.assertIsNone(self.w.store().settlement(next_plan['plan']))
+        self.assertFalse(next_plan.get('auto_settled'))
+        self.assertEqual(self.w.carry(),{A:100})
+        self.assertEqual(set(self.fake.calls),{'health'})
+
+    def test_empty_preview_and_active_epoch_are_read_only(self):
+        before=self.w.store().path.read_bytes()
+        for result in (self.empty_epoch(8,preview=True),self.empty_epoch(9)):
+            self.assertTrue(result['preview'])
+            self.assertNotIn('plan',result)
+            self.assertFalse(result.get('auto_settled'))
+        self.assertEqual(before,self.w.store().path.read_bytes())
+        self.assertFalse((self.w.state_dir/'backups').exists())
+        self.assertEqual(list(self.root.glob('*.csv')),[])
+
+    def test_retry_empty_plan_after_backup_failure_reuses_digest(self):
+        from payout_state import StateStore
+        with patch.object(StateStore,'backup',side_effect=OSError('backup unavailable')):
+            with self.assertRaises(OSError): self.empty_epoch()
+        store=self.w.store()
+        d=self.w.plan_for_epoch(8)
+        self.assertIsNone(store.settlement(d))
+        changed={'blocks':[{'lost':False,'mature':True,'state_hash':'new-block'}]}
+        with patch.object(payout_app,'live_block_report',return_value=changed):
+            with self.assertRaisesRegex(ValueError,'неучтённый блок'):
+                self.empty_epoch()
+        self.assertIsNone(store.settlement(d))
+        with patch.object(payout_app,'live_block_report',return_value={'blocks':[]}):
+            result=payout_app.calculate_epoch(self.w,8,provider=lambda *a:self.fail('recalculation'))
+        self.assertEqual(result['plan'],d)
+        self.assertTrue(result['auto_settled'])
+        self.assertEqual(store.settlement(d),{})
+
+    def test_empty_epoch_cannot_bypass_an_unsettled_withdrawal(self):
+        from payout_workflow import UnsettledOperation
+        d=self.w.withdraw(A,10,password='test')['plan']
+        self.fake.include()
+        before=self.w.store().path.read_bytes()
+        with self.assertRaises(UnsettledOperation): self.empty_epoch()
+        self.assertEqual(self.w.store().path.read_bytes(),before)
+        self.assertIsNone(self.w.store().settlement(d))
+        self.assertFalse((self.root/'e8_payouts.csv').exists())
+
+    def test_plan_cli_json_reports_actual_empty_settlement(self):
+        import payout_cli
+        out=io.StringIO()
+        original=payout_app.calculate_epoch
+        data=dict(self.data,blocks=[],report={'blocks':[]})
+        def calculate(w,e,preview=False):
+            return original(w,e,preview=preview,provider=lambda *args:data)
+        with patch('payout_workflow.LiveAdapter',return_value=self.fake), \
+                patch.object(payout_cli,'load_config',return_value=self.config), \
+                patch.object(payout_cli.tunnel,'ensure',return_value={}), \
+                patch.object(payout_app,'calculate_epoch',side_effect=calculate), \
+                patch('getpass.getpass',side_effect=AssertionError('unexpected password prompt')), \
+                contextlib.redirect_stdout(out):
+            code=payout_cli.main(['plan','--epoch','8','--json','--project-root',str(self.root)])
+        self.assertEqual(code,0)
+        result=json.loads(out.getvalue())
+        self.assertTrue(result['auto_settled'])
+        self.assertTrue(result['payment_status']['settled'])
+        self.assertEqual(self.w.store().settlement(result['plan']),{})
+
+    def test_empty_plan_rechecks_chain_before_settlement(self):
+        from payout_state import StateError
+        self.config['MINIMUM_PAYOUT']='1'
+        original=self.fake.health
+        def reorg(epoch=None,wallet=False):
+            h=original(epoch=epoch,wallet=wallet)
+            if epoch==8 and wallet: h['best_chain']=[]
+            return h
+        self.fake.health=reorg
+        with self.assertRaisesRegex(StateError,'ancestry'):
+            payout_app.calculate_epoch(self.w,8,provider=lambda *a:self.data)
+        self.assertIsNone(self.w.store().settlement(self.w.plan_for_epoch(8)))
+        self.assertEqual(self.w.carry(),{})
+        self.assertEqual(set(self.fake.calls),{'health'})
+
     def blocked_plan(self):
         import payout_cli
         original=payout_app.calculate_epoch

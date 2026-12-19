@@ -6,6 +6,7 @@ never authorize retry. Legacy artifacts are evidence, never a send queue.
 import ast
 import hashlib
 import json
+import os
 import re
 import uuid
 from datetime import datetime
@@ -581,22 +582,37 @@ class Workflow:
                 self._emit('locked')
             except Exception: raise StateError('wallet lock response failed; verify daemon wallet is locked before further operation') from None
         return {'plan':digest,'intents':store.list_intents(plan_digest=digest),'settled':False}
+    def _automatic_backup(self,label):
+        """Snapshot state and local inputs while the caller holds the wallet lock."""
+        parent=self.state_dir/'backups'
+        parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        extras=list(self.root.glob('*.csv'))
+        for name in ('config.yml','payout_ledger.json'):
+            if (self.root/name).exists(): extras.append(self.root/name)
+        destination=parent/('auto-'+label+'-'+uuid.uuid4().hex[:12])
+        self.store().backup(destination,extra_files=extras)
+        return os.path.relpath(destination,self.root)
+
     def reconcile(self,digest,*,commit=False):
         with wallet_lock(self.state_dir,self.wallet):
-            store=self.store(); plan=store.get_plan(digest); kind=plan.get('kind','payout')
-            from payout_batch_state import is_batch_plan
-            if is_batch_plan(plan):
-                from payout_batch import reconcile
-                return reconcile(self,store,plan,digest,commit=commit)
-            health=self.health(epoch=plan['epoch'] if kind=='payout' else None,wallet=True)
-            self._check_plan(plan,health,kind); chain,pool=self._evidence(plan,health)
-            intents=store.list_intents(plan_digest=digest); self._replay_guard(plan,chain,pool,intents)
-            # Preview is truly read-only; assess fresh proof without journal transitions.
-            if not commit: return {'plan':digest,'commit':False,'intents':intents,'chain_matches':[r for r in chain if any(same_payment(i,r) for i in intents)]}
-            intents=self._refresh(store,plan,digest,chain,pool)
-            self._emit('proofs',plan=plan,intents=intents,chain=chain,pool=pool,required_depth=self.tx_depth(plan))
-            if len(intents)!=len(plan['payments']) or any(i['status'] not in ('confirmed','failed') for i in intents): raise PendingPayments('pending/unknown or unsent payments: no financial commit')
-            return self._commit_accounting(store,plan,digest,intents,health,kind)
+            return self._reconcile(digest,commit=commit)
+
+    def _reconcile(self,digest,*,commit):
+        """Reconcile under the same wallet lock as the calling operation."""
+        store=self.store(); plan=store.get_plan(digest); kind=plan.get('kind','payout')
+        from payout_batch_state import is_batch_plan
+        if is_batch_plan(plan):
+            from payout_batch import reconcile
+            return reconcile(self,store,plan,digest,commit=commit)
+        health=self.health(epoch=plan['epoch'] if kind=='payout' else None,wallet=True)
+        self._check_plan(plan,health,kind); chain,pool=self._evidence(plan,health)
+        intents=store.list_intents(plan_digest=digest); self._replay_guard(plan,chain,pool,intents)
+        # Preview is truly read-only; assess fresh proof without journal transitions.
+        if not commit: return {'plan':digest,'commit':False,'intents':intents,'chain_matches':[r for r in chain if any(same_payment(i,r) for i in intents)]}
+        intents=self._refresh(store,plan,digest,chain,pool)
+        self._emit('proofs',plan=plan,intents=intents,chain=chain,pool=pool,required_depth=self.tx_depth(plan))
+        if len(intents)!=len(plan['payments']) or any(i['status'] not in ('confirmed','failed') for i in intents): raise PendingPayments('pending/unknown or unsent payments: no financial commit')
+        return self._commit_accounting(store,plan,digest,intents,health,kind)
 
     def _commit_accounting(self,store,plan,digest,intents,health,kind):
         existing=store.settlement(digest)

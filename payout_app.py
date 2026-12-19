@@ -97,6 +97,39 @@ def _export(path,amounts):
     finally: os.unlink(tmp)
 
 
+def _settle_empty_epoch(workflow,store,result,health):
+    """Finish a saved zero-payment plan under calculate_epoch's wallet lock."""
+    digest=result['plan']
+    if workflow.readonly or result['calculation']['net_nano'] or store.settlement(digest) is not None:
+        return
+    plan=store.get_plan(digest)
+    if (plan.get('kind','payout')!='payout' or plan['payments']
+            or store.list_intents(plan_digest=digest)):
+        raise StateError('Для автозакрытия требуется пустой план выплат без операций.')
+    if result.get('existing'):
+        # A previous invocation may have stopped between saving and settlement.
+        # Recheck the same guards as plan creation, excluding only this plan.
+        frozen={b['state_hash'] for b in result['reward_blocks']}
+        for block in result['block_report']['blocks']:
+            if not block['lost'] and (not block['mature'] or block['state_hash'] not in frozen):
+                raise StateError('В архиве есть несозревший или неучтённый блок. Автозакрытие эпохи остановлено.')
+        workflow._unsettled(store,except_digest=digest)
+        workflow._verify_previous(store,health,current_digest=digest,next_epoch=plan['epoch'])
+        if (workflow._checked_ledger(store,recover_digest=digest) is None
+                and store.carry_balances(workflow.wallet,workflow.network)!=plan['carry_before_nano']):
+            raise StateError('Переносимые остатки изменились после сохранения пустого плана.')
+    workflow._automatic_backup('before-'+digest[:12])
+    workflow._reconcile(digest,commit=True)
+    result['payment_status']=plan_status(store,digest)
+    if not result['payment_status']['settled']:
+        raise StateError('Не удалось подтвердить закрытие пустой эпохи.')
+    result['auto_settled']=True
+    try:
+        result['backup']=workflow._automatic_backup('after-'+digest[:12])
+    except OSError as error:
+        raise StateError(f"Эпоха {plan['epoch']} закрыта. Не удалось сохранить итоговую резервную копию.") from error
+
+
 def calculate_epoch(workflow,epoch,*,preview=False,provider=live_inputs):
     with wallet_lock(workflow.state_dir,workflow.wallet):
         # Resolve live era before interpreting an epoch number reused at a fork.
@@ -114,11 +147,13 @@ def calculate_epoch(workflow,epoch,*,preview=False,provider=live_inputs):
                 from payout_batch import EpochBatchAdapter
                 wallet_health=EpochBatchAdapter(workflow,plan,digest).health()
             else:wallet_health=workflow.health(wallet=True)
-            return {'epoch':epoch,'plan':digest,'calculation':plan['calculation'],'preview':False,'existing':True,
-                    'wallet':wallet_summary(workflow,wallet_health),
+            result={'epoch':epoch,'plan':digest,'calculation':plan['calculation'],'preview':False,'existing':True,
                     'block_report':live_block_report(workflow,epoch,health),
                     'reward_blocks':plan['inputs'].get('blocks',[]),'staking':plan['inputs'].get('stakes',[]),
                     'payment_status':plan_status(store,digest)}
+            _settle_empty_epoch(workflow,store,result,health)
+            result['wallet']=wallet_summary(workflow,wallet_health)
+            return result
         data=provider(workflow,epoch,health)
         if not preview and any(not b['lost'] and not b['mature'] for b in data['report']['blocks']):
             raise StateError('closed epoch still has immature producer blocks; wait before freezing payout plan')
@@ -140,6 +175,9 @@ def calculate_epoch(workflow,epoch,*,preview=False,provider=live_inputs):
                 compatibility=workflow.root/f'e{epoch}_{suffix}.csv'
                 if not compatibility.exists(): _export(compatibility,amounts)
             result['plan']=digest
+            _settle_empty_epoch(workflow,store,result,health)
+            if result.get('auto_settled'):
+                result['wallet']=wallet_summary(workflow,wallet_health)
         return result
 
 
@@ -155,10 +193,15 @@ def report(result):
         return
     c=result['calculation']; policy=c['policy']; status=result.get('payment_status',{})
     print(f"\nЭпоха {result.get('epoch','—')} · расчёт выплат")
+    closed_empty=status.get('settled') and not c['net_nano']
     if result['preview']: print('Предварительный расчёт: план не сохранён, отправка по нему недоступна.')
+    elif closed_empty:
+        action='закрыта автоматически' if result.get('auto_settled') else 'уже закрыта'
+        print(paint(f"Эпоха {result['epoch']} {action}. Выплат нет, запускать mina_pay не нужно.",'green'))
+        if result.get('backup'): print('Резервная копия (от корня проекта): '+result['backup'])
     elif result.get('existing'): print('Сохранённый расчёт — суммы не пересчитывались.')
     else: print('Расчёт сохранён. Суммы зафиксированы для отправки.')
-    if status:
+    if status and not closed_empty:
         print('Учёт выплат: '+('завершён' if status['settled'] else 'ещё не завершён'))
         print('Статусы платежей ниже — по локальному журналу; свежую глубину проверяет mina_pay.')
     print(paint('\nКошелёк сейчас','cyan'))
@@ -207,16 +250,20 @@ def report(result):
     total=sum(c['net_nano'].values())
     fees=sum(c['payment_fees_nano'].values()) if batch else len(c['net_nano'])*policy['fee_nano']
     print(f"\nПо плану: {len(c['net_nano'])} платежей · {mina(total)} MINA")
-    if batch:
+    if batch and c['net_nano']:
         size=policy['batch_size']
         print(f"Пакетов: {(len(c['net_nano'])+size-1)//size} · до {size} получателей в пакете · комиссия пакета {mina(policy['fee_nano'])} MINA")
     print(f"Сетевые комиссии: {mina(fees)} MINA · Всего с комиссиями: {mina(total+fees)} MINA")
-    if delegate_funded:
+    if delegate_funded and c['net_nano']:
         print('Комиссия пакета разделена между его получателями и вычтена после комиссии валидатора.' if batch else
               'Сетевая комиссия каждой отправки вычтена из награды её получателя после комиссии валидатора.')
     print('Минимальная выплата: '+mina(policy.get('minimum_nano',0))+' MINA')
-    print('Плановый остаток долга после успешных выплат: '+mina(sum(max(0,n) for n in c['carry_after_nano'].values()))+' MINA')
-    print('При неуспешном платеже его сумма остаётся долгом; окончательный остаток определяет сверка.')
+    carry=mina(sum(max(0,n) for n in c['carry_after_nano'].values()))
+    if closed_empty:
+        print(f'На следующие эпохи перенесено {carry} MINA.')
+    else:
+        print('Плановый остаток долга после успешных выплат: '+carry+' MINA')
+        print('При неуспешном платеже его сумма остаётся долгом; окончательный остаток определяет сверка.')
     stakes=result.get('staking',[])
     if stakes:
         last_slot=max((b['slot'] for b in result.get('reward_blocks',[])),default=0)

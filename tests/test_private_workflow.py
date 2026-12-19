@@ -47,6 +47,29 @@ class PrivateWorkflowTests(unittest.TestCase):
         data=self.ledger.load(self.path)
         self.assertEqual(len(data['history']),2); self.assertEqual(data['history'][0],{'epoch':6,'note':'already reconciled'})
         self.assertEqual(data['history'][1]['deltas'][A],self.ledger._amount('0.000000025'))
+    def test_empty_balance_recovers_if_private_ledger_was_written_first(self):
+        import payout_app
+        self.config['MINIMUM_PAYOUT']='1'
+        data={'ledger_hash':'ledger','stakes':[{'public_key':A,'balance':'1','timing':None}],
+              'blocks':[{'reward_nano':100,'snark_nano':0,'fees_nano':0,'slot':1,
+                         'winner':A,'state_hash':'block','height':1}],
+              'base_coinbase_nano':100,'foundation':[],'labs':[],
+              'report':{'blocks':[{'state_hash':'block','height':1,'lost':False,'mature':True}]}}
+        with patch.object(StateStore,'settle',side_effect=OSError('simulated crash')):
+            with self.assertRaises(OSError):
+                payout_app.calculate_epoch(self.w,8,provider=lambda *args:data)
+        d=self.w.plan_for_epoch(8)
+        self.assertIsNone(self.w.store().settlement(d))
+        after=self.path.read_bytes()
+        with patch.object(payout_app,'live_block_report',return_value=data['report']):
+            result=payout_app.calculate_epoch(self.w,8,provider=lambda *a:self.fail('recalculation'))
+        self.assertEqual(result['plan'],d)
+        self.assertTrue(result['auto_settled'])
+        self.assertEqual(self.w.carry(),{A:75})
+        self.assertEqual(self.path.read_bytes(),after)
+        self.assertEqual(len(self.ledger.load(self.path)['history']),2)
+        self.assertEqual(set(self.fake.calls),{'health'})
+
     def test_missing_imported_ledger_does_not_turn_off_carry(self):
         self.path.unlink()
         with self.assertRaises(StateError): self.w.carry()

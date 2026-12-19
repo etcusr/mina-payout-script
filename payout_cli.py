@@ -101,19 +101,9 @@ def wait_for_proofs(workflow,digest,seconds):
 
 def automatic_backup(workflow, label):
     """Consistent private snapshot; a failed pre-send backup prevents signing."""
-    import os
-    import uuid
     from payout_state import wallet_lock
     with wallet_lock(workflow.state_dir,workflow.wallet):
-        store=workflow.store()
-        parent=workflow.state_dir/'backups'
-        parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-        extras=list(workflow.root.glob('*.csv'))
-        for name in ('config.yml','payout_ledger.json'):
-            if (workflow.root/name).exists(): extras.append(workflow.root/name)
-        destination=parent/('auto-'+label+'-'+uuid.uuid4().hex[:12])
-        store.backup(destination,extra_files=extras)
-        return os.path.relpath(destination,workflow.root)
+        return workflow._automatic_backup(label)
 
 
 def finish_progress(workflow):
